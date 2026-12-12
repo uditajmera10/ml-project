@@ -1,720 +1,521 @@
-# Planning Tech Spec: PEFT / LoRA End-Semester Project
+# Implementation Plan: Low-Resource Adaptation of Flan-T5-small
 
-**Document version:** 1.0  
-**Date:** 12 December 2026  
-**Team:** Aman, Jai, Udit, Mihir  
-**Status:** Planning only — no implementation in this document  
-
-**Source materials:** `PEFT_LoRA_Project_Brief.pdf`, `peft-project-slides.pptx`, `BERT_Fine_tuning.ipynb` (professor reference)
-
----
-
-## 1. Executive Summary
-
-This project systematically compares **parameter-efficient fine-tuning (PEFT)** methods against a frozen **FLAN-T5-small** (~77M) backbone on **three shared NLP tasks** (sentiment, information extraction, summarization), plus a **fourth biomedical QA dataset** chosen to surface conditions where **LoRA is expected to be comparatively inefficient** relative to fuller adaptation.
-
-The experimental core follows the team slides: **five tracks** per dataset — zero-shot baseline, **LoRA**, **QLoRA**, **Prefix-Tuning**, and **SimplexLoRA** — with validation-based hyperparameter selection and consistent logging of **task metrics**, **trainable parameter counts**, **peak GPU memory**, and **wall-clock training time**.
-
-The brief additionally requires **three research paper analyses**, **theoretical comparison** of adaptation techniques, a **reproducible implementation architecture**, and **individual member contributions**. This spec maps those deliverables to concrete engineering and evaluation decisions without writing training code.
-
-**Reference implementation pattern** (from course notebook): Hugging Face `datasets` → tokenization / formatting → fresh model load per experiment → `Trainer` + `TrainingArguments` → `compute_metrics` → aggregated results table — extended from BERT sequence-classification (SST-2) to FLAN-T5 seq2seq generation with PEFT.
+**Version:** 2.0 — replaces the v1 planning spec (v1 is kept in git commit `d5b044c`)
+**Date:** 12 December 2026
+**Team:** Aman, Jai, Udit, Mihir
+**Status:** Draft for approval; decisions recorded in §13. **No code is written until this plan is approved.**
+**Final submission:** 18 December 2026, so the plan runs on a 6-day schedule (§10).
 
 ---
 
-## 2. Project Objectives & Deliverables
+## 0. What changed from v1
 
-### 2.1 Primary objective (from brief)
-
-Understand how large pretrained language models can be adapted to new tasks and domains under **limited compute**, by exploring PEFT (emphasis on **LoRA** and **Prefix-Tuning**), comparing methods fairly, and documenting trade-offs in performance, memory, and training cost.
-
-### 2.2 Deliverables mapped to brief
-
-| Brief deliverable | Initial eval (slides: 21 Nov 2026) | This spec’s concrete output |
-|-------------------|--------------------------------------|-----------------------------|
-| Three detailed research paper analyses | Yes | Papers: Hu et al. (LoRA), Li & Liang (Prefix-Tuning), Dettmers et al. (QLoRA); optional fourth write-up on Shalygin et al. (SimplexLoRA) if implemented |
-| Dataset selection and justification | Yes | §7 — three primary + PubMedQA (LoRA-weak case) |
-| Theoretical comparison of adaptation techniques | Yes | §4, §16 appendix |
-| Proposed architecture and implementation plan | Yes | §11 |
-| Individual contributions and evaluation methodology | Yes | §12, §10 |
-
-### 2.3 Exploratory contributions (from brief — prioritize subset)
-
-| Theme | Planned coverage in experiments |
-|-------|--------------------------------|
-| LoRA vs Prefix-Tuning vs (optional) full FT | All datasets; full FT only if feasible on T4 for smallest task |
-| LoRA rank vs performance / memory | LoRA r ∈ {4, 8, 16}; QLoRA at matched rank |
-| Extremely limited training data | Ablation: 10% / 25% train subsample on PhraseBank and PubMedQA |
-| Combining PEFT techniques | Out of scope unless time permits (§3) |
-| Performance vs trainable parameters | Logged for every run |
-| Quantization (QLoRA) | Dedicated track on all datasets |
-| Domain generalization / catastrophic forgetting | PubMedQA as domain-shift probe; optional pre/post eval on PhraseBank after biomedical FT |
+- **Scope is implementation only.** The research-paper analyses (already delivered) and the technical-understanding section (covered in the viva) are removed.
+- **Methods grew from 5 tracks to 12 trained methods plus zero-shot**, following the refined project description: full fine-tuning, LoRA, DoRA, QLoRA, Prefix-Tuning, Prompt-Tuning, P-Tuning, bottleneck adapters, (IA)³, LoRA + Prefix, LoRA + Adapter, and SimplexLoRA built from scratch.
+- **Fourth dataset changed from PubMedQA to ChEBI-20** (molecule → description). Reasoning is in §3.5.
+- **New studies:** out-of-distribution test on financial tweets, forgetting test, low-data test, and inference speed for merged vs unmerged adapters.
+- **Full fine-tuning is a baseline on every dataset.** At 77M parameters it fits easily on a 16 GB T4.
+- **Compressed to 6 days.** Learning rates are tuned on PhraseBank only, DialogSum and ChEBI-20 get shorter training budgets, and the studies are cut down and split into priority tiers (§6, §8, §10).
+- **Library research changed several design choices** (§2.4, §4.2): PEFT's Prefix-Tuning only reaches the T5 decoder, combinations need the AdapterHub `adapters` library, the two libraries need different `transformers` versions, and Flan-T5 must train in fp32 on a T4.
 
 ---
 
-## 3. Scope & Out of Scope
+## 1. Goal and questions
 
-### 3.1 In scope
+**Goal:** understand how a pretrained model can be adapted cheaply, how each technique works internally, and what each trades off in quality, memory, compute and generalization. Every method runs on the same model, data, training budget and evaluation.
 
-- Single backbone: `google/flan-t5-small` (encoder–decoder, instruction-tuned T5).
-- Five methods: **Zero-shot**, **LoRA**, **QLoRA**, **Prefix-Tuning**, **SimplexLoRA**.
-- Three primary datasets + **PubMedQA** as domain-shift / LoRA-efficiency challenge set.
-- Unified input template: **instruction + source text** → **target string** (generation).
-- Metrics per task; hyperparameter selection on **validation** only.
-- Artifact storage: adapters, configs, metrics JSON, optional merged weights for LoRA.
-- Professor-style code organization: modular runners, `Trainer`, PEFT / bitsandbytes integration.
-
-### 3.2 Out of scope (unless explicitly added later)
-
-- Full fine-tuning of entire FLAN-T5 on DialogSum (VRAM / time risk) — optional baseline on PhraseBank only.
-- Training or hosting models > 1B parameters.
-- Prompt-Tuning, P-Tuning, AdapterHub (covered theoretically; not all eight brief techniques will be implemented).
-- Production deployment, RLHF, or multi-task adapter fusion.
-- SimplexLoRA custom CUDA kernels — use reference repo or faithful reimplementation in PyTorch/PEFT.
-- Clinical use of biomedical models (research / coursework only).
+| # | Question | Experiment | Main output |
+|---|----------|------------|-------------|
+| Q1 | How close do PEFT methods get to full fine-tuning, and with how many parameters? | E1 core matrix | Score vs trainable-parameter plot per dataset; "gain recovered" table (§7.1) |
+| Q2 | How much rank does LoRA really need? | E2 rank sweep | Score vs rank, near-domain tasks vs ChEBI-20 |
+| Q3 | How much memory does 4-bit quantization save, and what does it cost in accuracy and speed? | E3 | LoRA vs QLoRA memory / time / quality table |
+| Q4 | How many virtual tokens do prompt-based methods need? | E4 | Score vs number of virtual tokens |
+| Q5 | Which methods cope best with very little training data? | E5 | Learning curves over training-set size |
+| Q6 | Does adapting to one task make the model forget others? | E6 | Forgetting matrix (trained task × probe task) |
+| Q7 | Do models still work on data from a different source (financial tweets instead of news)? | E7 | In-domain vs out-of-domain Macro-F1 |
+| Q8 | Where does LoRA fall short? | E1 + E2 on ChEBI-20 | Gain recovered on ChEBI-20 vs the three core tasks |
+| Q9 | What does each method cost at inference time, merged vs unmerged? | E8 | Latency and throughput table |
 
 ---
 
-## 4. Techniques Overview & Selection Rationale
+## 2. Fixed setup (applies to every run)
 
-### 4.1 Techniques mentioned in course brief (8)
+### 2.1 Model
 
-| Technique | Implement? | Rationale |
-|-----------|------------|-----------|
-| Full fine-tuning | Optional baseline | Ground truth for adaptation capacity; feasible on PhraseBank (~4.8k); risky on DialogSum |
-| PEFT (umbrella) | Yes | Project theme |
-| LoRA | Yes | Core method; team slides; strong HF/PEFT support |
-| QLoRA | Yes | Memory story; pairs with LoRA rank matching |
-| Prefix-Tuning | Yes | Contrasts with weight-update methods; decoder prefix on T5 |
-| Prompt-Tuning | No (impl) | Theoretically compare vs Prefix in report |
-| P-Tuning | No (impl) | Same |
-| Adapter-based FT | No (impl) | Professor notebook covers adapters on BERT; cite in theory section |
-
-### 4.2 Team-selected methods (slides)
-
-| Method | Mechanism on FLAN-T5-small | Why included |
-|--------|----------------------------|--------------|
-| **Zero-shot** | Frozen weights, task prompts only | Lower bound; no trainable params |
-| **LoRA** | Low-rank ΔW on selected projections | Default PEFT; rank sweep |
-| **QLoRA** | 4-bit NF4 frozen base + LoRA | Isolate quantization vs full-precision LoRA |
-| **Prefix-Tuning** | Trainable K/V prefix tokens in decoder | Steers attention without weight merge |
-| **SimplexLoRA** | Learn per-adapter ranks under fixed budget | Tests whether big-model findings transfer to 77M |
-
-### 4.3 Selection principles
-
-1. **Fair comparison:** Same data splits, prompts, decoding, seeds, and evaluation scripts across methods.
-2. **Encoder–decoder fit:** FLAN-T5 already expects instruction-following text; aligns with Dolly and custom prompts for PhraseBank / DialogSum / PubMedQA.
-3. **Course alignment:** Extend notebook patterns (`peft`, `Trainer`, parameter counting) rather than bespoke training loops.
-4. **Compute realism:** Target **Colab T4 (16 GB)** as minimum; design so DialogSum uses gradient checkpointing and modest max length.
-
----
-
-## 5. Research Papers Plan
-
-Each analysis must cover: **motivation**, **problem statement**, **method / architecture**, **mathematical formulation**, **experiments**, **datasets**, **results vs baselines**, **limitations**, and **ideas reusable in this project**.
-
-### 5.1 Paper 1 — LoRA (required)
-
-- **Citation:** Hu, J., et al. (2021). *LoRA: Low-Rank Adaptation of Large Language Models.* ICLR 2022. arXiv:2106.09685.
-- **Focus:** Low-rank decomposition ΔW = BA, scaling α/r, targeting attention projections, merge at inference.
-- **Link to project:** Rank sweep {4,8,16}, Q/V modules on T5, parameter budget formulas in §16.
-
-### 5.2 Paper 2 — Prefix-Tuning (required)
-
-- **Citation:** Li, X. L., & Liang, P. (2021). *Prefix-Tuning: Optimizing Continuous Prompts for Generation.* ACL 2021. arXiv:2101.00190.
-- **Focus:** Virtual prefix tokens per layer; only prefix trainable; comparison to full FT and prompt-tuning.
-- **Link to project:** Decoder prefix length tuning; stability notes on summarization (slides).
-
-### 5.3 Paper 3 — QLoRA (required)
-
-- **Citation:** Dettmers, T., et al. (2023). *QLoRA: Efficient Finetuning of Quantized LLMs.* NeurIPS 2023. arXiv:2305.14314.
-- **Focus:** NF4, double quantization, paged optimizers; quality vs full-precision FT.
-- **Link to project:** 4-bit backbone + matched LoRA config; memory logging.
-
-### 5.4 Paper 4 — SimplexLoRA (strongly recommended if implemented)
-
-- **Citation:** Shalygin, I., et al. (2026). *SimplexLoRA: Dynamic Rank Updating via Alternating Minimization with Simplex Projection.* EMNLP 2026 Findings. arXiv:2610.37206.
-- **Focus:** Simplex-constrained adapter weights; warm-up phases; rank reallocation at fixed budget.
-- **Link to project:** K=5 repetitions, ~5% of training for search (per slides); validate on 77M model.
-
-### 5.5 Distribution across team (suggestion)
-
-| Member | Paper lead | Experiment lead (suggestion) |
-|--------|------------|------------------------------|
-| Aman | LoRA (Hu) | LoRA + rank ablations |
-| Jai | Prefix-Tuning (Li & Liang) | Prefix-Tuning + prompt design |
-| Udit | QLoRA (Dettmers) | QLoRA + memory benchmarks |
-| Mihir | SimplexLoRA (Shalygin) | SimplexLoRA + PubMedQA domain study |
-
-Adjust to match actual assignments; **each member must own at least one experiment** per brief.
-
----
-
-## 6. Model & Infrastructure
-
-### 6.1 Backbone
+`google/flan-t5-small`, loaded fresh from the same pinned checkpoint revision for every run.
 
 | Property | Value |
-|----------|--------|
-| Model ID | `google/flan-t5-small` |
-| Parameters | ~77M (encoder–decoder) |
-| Task API | `AutoModelForSeq2SeqLM` + seq2seq generation |
-| Precision (default track) | FP16 or FP32 (match notebook: GPU-friendly FP16 when stable) |
-| QLoRA track | 4-bit NF4 via `bitsandbytes`, compute in fp16/bf16 |
+|----------|-------|
+| Parameters | ~77M |
+| Layers | 8 encoder + 8 decoder |
+| Hidden size (d_model) | 512 |
+| Attention | 6 heads × 64 = 384-wide q/k/v/o projections |
+| Feed-forward | gated (wi_0, wi_1: 512 → 1024; wo: 1024 → 512) |
+| Vocabulary | 32,128 tokens; input embedding and LM head are **not** tied (16.4M params each, ~43% of the model together) |
 
-### 6.2 Hardware assumptions
+### 2.2 Precision
 
-| Environment | GPU | Notes |
-|-------------|-----|--------|
-| Primary dev | Colab T4 16 GB | Batch size 4–8, grad accumulation 2–4 |
-| Stretch | A100 40 GB | Larger batch, longer DialogSum sequences |
-| CPU-only | Not supported for QLoRA training | Zero-shot / tiny smoke tests only |
+- **fp32 for every non-quantized run.** Flan-T5 was pretrained in bf16 on TPUs; fp16 training overflows and produces NaN loss, and the T4 has no bf16 support.
+- **QLoRA:** 4-bit NF4 weight storage with fp32 compute, so the only difference from LoRA is how the frozen weights are stored.
 
-### 6.3 Software stack (target versions)
+### 2.3 Hardware
 
-Pin in `requirements.txt` at implementation time:
+- **All reported numbers come from one GPU type: NVIDIA T4 16 GB on Google Colab** (decided). Each run records the GPU name; memory and timing numbers from any other GPU are not used. A Kaggle T4 (same chip) is the emergency overflow if Colab quota runs out.
+- The Mac is used for development and smoke tests only. QLoRA needs `bitsandbytes`, which needs CUDA, so QLoRA is only tested on the T4.
 
-| Package | Role |
-|---------|------|
-| `transformers` ≥ 4.40 | FLAN-T5, Trainer, generation |
-| `datasets` | HF dataset loaders |
-| `accelerate` | Multi-GPU / mixed precision |
-| `peft` ≥ 0.10 | LoRA, Prefix-Tuning, QLoRA prep |
-| `bitsandbytes` | 4-bit quantization (QLoRA) |
-| `torch` ≥ 2.1 | Training |
-| `evaluate` / `rouge-score` | ROUGE-L |
-| `scikit-learn` | Macro-F1 |
-| `pandas`, `matplotlib` | Results tables / plots (notebook parity) |
+### 2.4 Software environment
 
-**Optional:** `trl` for seq2seq helpers; SimplexLoRA reference code from [brain-lab-research/SimplexLoRA](https://github.com/brain-lab-research/SimplexLoRA).
+The AdapterHub `adapters` library (v1.3.0) requires `transformers ~=4.57.6`, while the newest PEFT (0.22) targets `transformers` 5.x. To keep timings comparable, **every method runs in one pinned environment**:
 
-### 6.4 Reproducibility
+| Package | Pin (confirmed on Day 1) | Why |
+|---------|----------------------------|-----|
+| `transformers` | 4.57.6 | Required by `adapters` 1.3.0 |
+| `peft` | 0.18.x, or the newest release that works with 4.57.6 | PEFT maintainers have confirmed 0.18 + 4.57.3 on Flan-T5 |
+| `adapters` | 1.3.0 | Bottleneck adapters and method combinations |
+| `bitsandbytes` | latest CUDA build | QLoRA |
+| `datasets` | ≥ 3 | Parquet loading |
+| `evaluate`, `rouge-score`, `nltk`, `scikit-learn` | latest | Metrics |
+| Python | 3.11+ | |
 
-- Global seed: `42` (match professor notebook).
-- Log: library versions, commit hash, GPU name, `torch.cuda.max_memory_allocated()` peak per run.
-- One **fresh** adapter initialization per (dataset, method, hyperparam) run — do not continue from another method’s weights.
+**Fallback if one environment can't hold both libraries:** two environments (PEFT and AdapterHub). LoRA runs in both as a calibration run, so any speed or memory difference between environments is measured rather than mixed into the results.
 
----
+### 2.5 Fairness rules
 
-## 7. Datasets
-
-### 7.1 Shared formatting convention
-
-All tasks use **text-to-text** formulation compatible with FLAN-T5:
-
-```
-input_text  = "{instruction}\n\n{source}"
-target_text = "{expected_output}"
-```
-
-Tokenization: `AutoTokenizer.from_pretrained("google/flan-t5-small")`; truncate inputs per dataset max length; targets padded in collator.
+1. Same data splits, prompt template, maximum lengths and decoding for every method on a dataset.
+2. Same training budget per dataset (§6.1). Only the learning rate is tuned per method, from a 3-point grid scored on validation.
+3. The checkpoint is chosen on validation; the test set is scored once per final configuration.
+4. Low-rank methods (LoRA, DoRA, QLoRA, SimplexLoRA) all adapt the same 48 matrices: q and v in every attention block (encoder self-attention, decoder self-attention, decoder cross-attention). They all use rank 8 in the main comparison; E2 varies the rank.
+5. Gradient checkpointing is off for every method, including QLoRA (PEFT's `prepare_model_for_kbit_training` turns it on by default; we disable it), so memory and time are compared like for like.
 
 ---
 
-### 7.2 Dataset A — Financial PhraseBank (primary)
+## 3. Datasets
 
-| Field | Detail |
-|-------|--------|
-| HF / source | `financial_phrasebank`, `sentences_allagree` (or team-agreed subset; ～2,264 sentences all-agree) — slides cite 4,846 with 3-class sentiment |
-| Task | 3-way financial sentiment: positive / neutral / negative |
-| Splits | Stratified 80/10/10 or use provided fold; **fix split seed** and share `split.json` in repo |
-| Metric | **Macro-F1** (equal weight per class) |
-| Why appropriate | Short text, clear labels, domain-specific language; tests classification via generation (“positive”) |
+### 3.1 Summary
 
-**Instruction template (example):**
+| ID | Dataset | Role | Source | Size | Task | Primary metric | Secondary |
+|----|---------|------|--------|------|------|----------------|-----------|
+| D1 | Financial PhraseBank | Core | `takala/financial_phrasebank`, `sentences_50agree` | 4,846 → stratified 80/10/10 | Sentence → sentiment word | Macro-F1 | Accuracy, invalid-output rate |
+| D2 | Dolly-15K information extraction | Core | `databricks/databricks-dolly-15k`, `category == information_extraction` | ~1.5k before filtering → 80/10/10 | Instruction + passage → answer | Token F1 | Exact match, ROUGE-L |
+| D3 | DialogSum | Core | `knkarthick/dialogsum` | 12,460 train / 500 val / 1,500 test rows | Dialogue → summary | ROUGE-L | ROUGE-1, ROUGE-2 |
+| D4 | ChEBI-20 | LoRA-weak | MolT5 GitHub, `blender-nlp/MolT5/ChEBI-20_data` | 33,008 pairs in the released files (26,407 / 3,301 / 3,300; the paper says 33,010); we use a fixed 10,000-pair training subset and 1,000-pair test subset (§6.1) | SMILES string → description | ROUGE-L | BLEU-2, BLEU-4 |
+| OOD | Twitter Financial News Sentiment | Evaluation only (Q7) | `zeroshot/twitter-financial-news-sentiment`, validation split | 2,388 tweets | Tweet → sentiment word | Macro-F1 | Accuracy |
+| FGT | SST-2 | Evaluation only (Q6) | `nyu-mll/glue`, `sst2` validation | 872 | Sentence → positive / negative | Accuracy | |
 
+### 3.2 Prompt templates
+
+Each input is an instruction plus the source text; the target is plain text.
+
+```text
+D1   Classify the sentiment of this financial news sentence as positive, neutral, or negative.
+     Sentence: {sentence}
+     Sentiment:                                                  → "positive" | "neutral" | "negative"
+
+D2   {instruction}
+     Context: {context}
+     Answer:                                                     → {response}
+
+D3   Summarize the following conversation.
+     {dialogue}
+     Summary:                                                    → {summary}
+
+D4   Describe this molecule.
+     SMILES: {smiles}
+     Description:                                                → {description}
+
+OOD  Same template as D1, with the tweet as the sentence. Labels: Bearish → negative, Bullish → positive, Neutral → neutral.
+FGT  Is the sentiment of this sentence positive or negative?
+     Sentence: {sentence}
+     Sentiment:                                                  → "positive" | "negative"
 ```
-Classify the sentiment of the following financial news sentence as positive, neutral, or negative.
-```
 
-**Source:** `{sentence}`  
-**Target:** `{label}` (lowercase string matching gold)
+### 3.3 Lengths and decoding
+
+| Dataset | Max source tokens | Max target tokens | Decoding |
+|---------|-------------------|-------------------|----------|
+| D1 / OOD / FGT | 128 | 4 | Greedy |
+| D2 | 512 | 128 | Greedy |
+| D3 | 512 | 128 | Greedy |
+| D4 | 512 | 256 | Greedy |
+
+Greedy decoding everywhere keeps evaluation cheap and makes the speed measurements simple. Prompt-Tuning and P-Tuning prepend virtual tokens to the encoder input; the source text is still truncated at the limits above, so every method sees the same text.
+
+### 3.4 Preparation notes per dataset
+
+- **D1 Financial PhraseBank.** The Hub repo still contains a loading script, which current `datasets` versions reject. A parquet conversion exists (Hub PR #10). Day 1 picks one loading path and saves a local snapshot. No official splits exist: we make a stratified 80/10/10 split with seed 42 (~3,876 / 485 / 485) and save the example IDs. Licence is CC BY-NC-SA 3.0, so the repo stores split IDs, not the data.
+- **D2 Dolly information extraction.** Keep rows with a non-empty context. Drop rows whose templated source exceeds 512 tokens or whose answer exceeds 128 tokens, and log how many were dropped. Fixed 80/10/10 split with seed 42. The test set is small (119 examples after filtering), so test scores get 95% bootstrap confidence intervals, and its forgetting probe (E6) uses all 119 instead of 200. Token F1 and exact match use SQuAD-style normalization (lowercase, strip punctuation and articles).
+- **D3 DialogSum.** The official test set is 500 dialogues with 3 reference summaries each, and the Hub version has 1,500 test rows, so dialogues are expected to repeat. Day 1 confirms this. We then score ROUGE per dialogue against all references (taking the best match) and also report single-reference ROUGE for comparison with published numbers. Log how many dialogues are truncated at 512 tokens.
+- **D4 ChEBI-20.** Three tab-separated files (CID, SMILES, description). In the released data the molecule's name is already replaced with "The molecule is …". Day 1 measures how often the T5 tokenizer produces unknown tokens on SMILES; if it is above 0.5%, we map the affected characters to placeholders, the same way for every method.
+- **OOD tweets.** The data is imbalanced (about 65% neutral), so Macro-F1 is the primary metric. Only the validation split is used; nothing is trained on tweets.
+- **FGT SST-2.** Flan-T5 already handles SST-2-style sentiment zero-shot, so it is a fair probe of "something the model could already do".
+
+### 3.5 Fourth dataset: why ChEBI-20 should be hard for LoRA
+
+**Published evidence.** Biderman et al. (2024), *LoRA Learns Less and Forgets Less*, found the largest LoRA-vs-full-fine-tuning gaps in domains far from pretraining. Code showed a bigger gap than math. On code, the common LoRA ranks (16 and 64) clearly trailed full fine-tuning and only rank 256 caught up. Full fine-tuning learned weight changes with 10–100× higher rank than typical LoRA settings, and the gap grew with more training data.
+
+**Why ChEBI-20 fits that pattern:**
+- The input is SMILES, a chemical notation that is essentially absent from Flan-T5's training data. It plays the role code played in Biderman et al., and unlike code it works with the T5 tokenizer (MolT5 trained T5 on SMILES with the stock tokenizer).
+- It has 26k training pairs and is a generation task, the setting where the gap grew in that study.
+- A published full fine-tuning reference exists: T5.1.1-small fine-tuned on ChEBI-20 reached ROUGE-L 0.545 and BLEU-4 0.415 (Edwards et al., 2022, after 50k steps). Our budget is smaller, so we expect lower absolute scores, but this confirms full fine-tuning can learn the task at this model size.
+- Mechanism: q/v LoRA can only re-weight attention. Learning what SMILES fragments mean most likely needs changes to the token embeddings and feed-forward layers, which q/v LoRA never touches. E2 tests this by raising the rank and by adding feed-forward targets.
+- ChEBI stands for "Chemical Entities of Biological Interest" (drugs, metabolites), which keeps the biomedical angle requested for this dataset.
+
+**Why not PubMedQA (the v1 choice).** It is a 3-way yes / no / maybe classification task with only 1,000 expert-labelled examples. Classification is the setting where LoRA usually matches full fine-tuning, so it is unlikely to show a gap.
+
+**Hypothesis.** On ChEBI-20, LoRA with q/v at rank 8 recovers clearly less of full fine-tuning's gain than on D1–D3. Raising the rank to 64 or more and adding feed-forward targets closes part of the gap.
+
+**Pilot gate (Day 2, 14 Dec).** Run zero-shot, full fine-tuning and LoRA rank 8 for one epoch on the 10,000-pair training subset. If LoRA recovers 90% or more of full fine-tuning's gain, the dataset doesn't serve its purpose and we switch to the backup.
+
+**Backup.** ChEBI-20 in the reverse direction (description → SMILES), where the decoder must write the unfamiliar notation. Metrics: BLEU, exact match and Levenshtein distance. It uses the same download.
 
 ---
 
-### 7.3 Dataset B — Dolly 15K — information extraction subset (primary)
+## 4. Methods and how each will be coded
 
-| Field | Detail |
-|-------|--------|
-| HF / source | `databricks/databricks-dolly-15k` |
-| Task filter | `information_extraction` category only (fact / span extraction from context) |
-| Splits | Fixed train/val/test after filter; document counts in README |
-| Metric | **Token F1** (and optional **exact match**) on normalized answer string |
-| Why appropriate | Instruction following + structured extraction; complements sentiment and summarization |
+### 4.1 Overview
 
-**Instruction template:** Use Dolly `instruction` field when present; else:
+Parameter counts marked "~" are estimates; the Day 1 smoke tests record exact counts for every method.
 
-```
-Extract the answer to the question from the context. Reply with only the answer span.
-```
+| ID | Method | Family | Library and entry point | What trains on Flan-T5-small | Trainable params | Mergeable at inference |
+|----|--------|--------|-------------------------|------------------------------|------------------|------------------------|
+| B0 | Zero-shot | Baseline | `transformers` | Nothing | 0 | n/a |
+| B1 | Full fine-tuning | Baseline | `transformers` `Seq2SeqTrainer` | Every weight | ~77M (100%) | n/a |
+| M1 | LoRA | Low-rank | PEFT `LoraConfig(r=8, lora_alpha=16, target_modules=["q","v"])` | A and B on 48 q/v matrices | 344,064 (0.45%) | Yes |
+| M2 | DoRA | Low-rank | PEFT `LoraConfig(..., use_dora=True)` | LoRA plus one magnitude vector per matrix | 362,496 | Yes |
+| M3 | QLoRA | Low-rank | PEFT + `BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type="nf4", bnb_4bit_use_double_quant=True, bnb_4bit_compute_dtype=float32)` | Same as LoRA on a 4-bit base | 344,064 | Only by dequantizing the base |
+| M4 | Prefix-Tuning | Learned prompts | PEFT `PrefixTuningConfig(num_virtual_tokens=20, prefix_projection=True)` | Key/value prefixes (decoder only, see §4.2) | ~ measured | No |
+| M5 | Prompt-Tuning | Learned prompts | PEFT `PromptTuningConfig(num_virtual_tokens=20, prompt_tuning_init=TEXT)` | Virtual token embeddings | ~10–20k | No |
+| M6 | P-Tuning | Learned prompts | PEFT `PromptEncoderConfig(num_virtual_tokens=20)` (MLP encoder) | Prompt-encoder network | ~ measured | No (prompt can be precomputed) |
+| M7 | Bottleneck adapter | Adapter | `adapters` `SeqBnConfig(reduction_factor=16)` | Down/up projections after each feed-forward block | ~0.5M | No |
+| M8 | (IA)³ | Adapter | PEFT `IA3Config` (T5 defaults: k, v, wo) | Learned scaling vectors | ~35k | Yes |
+| M9 | LoRA + Prefix | Combination | `adapters` `ConfigUnion(LoRAConfig(r=8), PrefixTuningConfig(prefix_length=20))` | Both parts | Sum of parts | LoRA part only |
+| M10 | LoRA + Adapter | Combination | `adapters` `ConfigUnion(LoRAConfig(r=8), SeqBnConfig(reduction_factor=16))` | Both parts | Sum of parts | LoRA part only |
+| M11 | SimplexLoRA | Low-rank (2026) | From scratch in PyTorch (§5) | A and B at learned per-matrix ranks; importance weights during the search | ≤ 344,064 | Yes |
+| C1 | LoRA (AdapterHub) | Control | `adapters` `LoRAConfig(r=8)` matched to M1's targets | Same as M1 | ≈ M1 | Yes |
 
-**Source:** `context` + `question` (if available in row)  
-**Target:** Dolly `response`
+**Why the LoRA count is exact:** each q or v matrix maps 512 → 384, so rank-8 LoRA adds 8 × (512 + 384) = 7,168 weights per matrix. There are 48 such matrices (8 encoder layers × 2, plus 8 decoder layers × 4), giving 344,064. DoRA adds a 384-wide magnitude vector per matrix: 48 × 384 = 18,432 more.
 
----
+### 4.2 Coding notes and T5-specific issues
 
-### 7.4 Dataset C — DialogSum (primary)
-
-| Field | Detail |
-|-------|--------|
-| HF / source | `knkarthick/dialogsum` (or official DialogSum HF mirror) |
-| Size | 13,460 dialogues (slides: 12,460 / 500 / 500 train/dev/test) |
-| Task | Abstractive dialogue summarization |
-| Metric | **ROUGE-L** (primary); report ROUGE-1 optionally |
-| Why appropriate | Longer inputs, generation-heavy; stresses context length and prefix/Lora on decoder |
-
-**Instruction template:**
-
-```
-Summarize the following conversation in a few sentences.
-```
-
-**Source:** `{dialogue}`  
-**Target:** `{summary}`
-
-**Preprocessing notes:** Truncate dialogue to `max_source_length` (e.g. 512–1024 tokens); monitor truncation rate on dev.
-
----
-
-### 7.5 Dataset D — PubMedQA (LoRA-inefficiency / domain-shift probe)
-
-**User intent (“like Dmed”):** A **medical / biomedical** setting where LoRA is **not expected to be the most efficient or effective** adaptation strategy on a **general-domain** small model.
-
-#### 7.5.1 Dataset details
-
-| Field | Detail |
-|-------|--------|
-| HF ID | `qiaojin/PubMedQA` |
-| Config | **`pqa_labeled`** — 1,000 expert-labeled instances (official benchmark subset) |
-| Citation | Jin et al. (2019), EMNLP-IJCNLP |
-| Task | Biomedical research QA: given abstract contexts + question, answer **yes** / **no** / **maybe** |
-| Optional train expansion | `pqa_artificial` (211k) for **training only** if team needs volume — **never** mix into official 1k labeled test protocol without documenting leakage rules |
-| Metric | **Macro-F1** on {yes, no, maybe}; **accuracy** secondary |
-| Splits | Stratified 70/15/15 on `pqa_labeled` with fixed seed, OR official 500-question test holdout from [pubmedqa GitHub](https://github.com/pubmedqa/pubmedqa) if reproduced |
-
-**Instruction template:**
-
-```
-You are a biomedical research assistant. Read the abstract contexts and answer the research question with exactly one word: yes, no, or maybe.
-```
-
-**Source:**
-
-```
-Question: {question}
-
-Abstract:
-{joined context sentences from context.contexts}
-```
-
-**Target:** `{final_decision}` (lowercase)
-
-#### 7.5.2 Why LoRA may underperform or be “inefficient” here
-
-Document these hypotheses in the final report with empirical validation:
-
-1. **Extreme domain shift:** FLAN-T5-small is instruction-tuned on general web tasks, not PubMed. Low-rank updates on attention layers **do not update embeddings**; biomedical terms (MeSH, chemical names, rare tokens) remain poorly represented in frozen representations (see vocabulary adaptation literature: ACL 2025 Findings on high-OOV medical summarization; MEDVOC, arXiv:2405.04163).
-
-2. **High-rank / full-representation need:** Med42 (arXiv:2404.14779) reports **full-parameter fine-tuning outperforms LoRA on a majority of medical LLM benchmarks** — suggesting clinical/biomedical tasks often need broader weight updates than a small-rank adapter provides.
-
-3. **Low-rank capacity ceiling:** Clinical transformer work (npj Health Systems, 2026) notes rank-16 LoRA adapters failed to capture **long-tailed, sparse signals** in rare-event clinical prediction versus full fine-tuning — analogous risk for nuanced yes/no/maybe reasoning over quantitative claims in abstracts.
-
-4. **Reasoning depth:** PubMedQA requires reasoning over **numeric and methodological** content in abstracts; prefix-only steering or very low rank may trail **full FT** or **higher-rank / embedding-involved** adaptation.
-
-5. **Practical “inefficiency”:** On this domain, teams may need **higher rank**, **more modules** (e.g. `q,k,v,o,wi_0,wi_1,wo` as in public FLAN-T5-PubMedQA LoRA checkpoints), or **QLoRA** just to fit training — yielding **diminishing returns per trainable parameter** vs gains on PhraseBank/Dolly.
-
-**Comparison strategy:** On PubMedQA, prominently compare **LoRA (best rank)** vs **Prefix-Tuning** vs **optional full FT** and report **accuracy/F1 gain per million trainable parameters**. Expect LoRA to improve over zero-shot but **plateau below full FT** or show **poor parameter efficiency** if hypotheses hold.
-
-#### 7.5.3 Alternative fourth dataset (backup)
-
-| Dataset | HF | LoRA-weak rationale |
-|---------|-----|---------------------|
-| MedQA-USMLE (`nnilayy/medqa-usmle` or `bigbio/med_qa`) | 4-option USMLE QA | Multi-hop clinical reasoning; embedding/vocabulary gap |
-| BioASQ | Factoid QA | Requires retrieval + domain lexicon |
-
-**Recommendation:** **PubMedQA `pqa_labeled`** — manageable size on T4, clear 3-way metric, strong citations, direct “medical” alignment with user request.
+- **B0 zero-shot.** Same template, lengths and decoding as the trained runs. This also measures how much the model already knows, since Flan's training mixture includes sentiment and summarization tasks.
+- **B1 full fine-tuning.** AdamW in fp32 needs about 1.2 GB for weights, gradients and optimizer states, plus activations. This fits a T4 for every dataset.
+- **M1 LoRA.** PEFT's `"q"` and `"v"` targets match both self-attention and cross-attention, giving the 48 matrices above. α = 2r for every rank, matching the professor's notebook (r = 8, α = 16) and common practice.
+- **M2 DoRA.** Same settings as LoRA. Each training step costs more because of the extra norm computation, which E8 and the training-time numbers will show. It merges like LoRA.
+- **M3 QLoRA.**
+  - `bitsandbytes` does not quantize embeddings or the LM head, so at most about 44M of the 77M weights become 4-bit. T5 also keeps its feed-forward `wo` layers in fp32 (another ~8M weights); Day 1 checks whether those are skipped too.
+  - Expected weight memory is therefore roughly half of fp32, not one-eighth. Activations and optimizer states don't change, so the total saving on this small model will be modest. That is an expected result for Q3, not a bug.
+  - Gradient checkpointing stays off (§2.5).
+- **M4 Prefix-Tuning.**
+  - PEFT injects the prefix through the attention cache (`past_key_values`), and the T5 encoder ignores that cache. PEFT documented in January 2026 that **Prefix-Tuning on encoder–decoder models only affects the decoder.** This matches the slides' plan ("train decoder K/V prefix"), but it is not the full method from the original paper.
+  - AdapterHub implements prefixes inside the attention layers, so its prefix (used in M9) reaches the encoder too (confirmed). We therefore add an AdapterHub prefix-only control (C2) so M9 is compared like for like.
+- **M5 Prompt-Tuning.** Initialized from the text of the task instruction, as in PEFT's seq2seq example. Lester et al. (2021) showed prompt tuning only catches up with full fine-tuning at around 10B parameters, so weak results on a 77M model are expected.
+- **M6 P-Tuning.** PEFT's prompt encoder with an MLP. After training, the prompt can be computed once and cached, so inference cost is the same as Prompt-Tuning.
+- **M7 bottleneck adapter.**
+  - AdapterHub's `adapters.init(model)` is applied to the standard `T5ForConditionalGeneration`, so training and generation code is shared with the PEFT methods.
+  - It uses a Pfeiffer-style adapter after the feed-forward block, with bottleneck size 512 / 16 = 32.
+  - This follows the professor's notebook, which used AdapterHub `SeqBnConfig` on BERT.
+- **M8 (IA)³.** PEFT's default T5 targets (k, v and the feed-forward output `wo`). It has the fewest trainable weights of any method here and needs a higher learning rate. The scaling vectors fold into the weights, so it is mergeable.
+- **M9 and M10 combinations.**
+  - These can't be built in PEFT: its mixed-adapter model rejects prompt-learning methods and has no bottleneck adapters. AdapterHub's `ConfigUnion` supports both.
+  - To separate "combining helps" from "AdapterHub differs from PEFT", the combinations are compared against AdapterHub-only parts: C1 for LoRA, M7 for the adapter, and C2 for the prefix.
+  - Combinations have more trainable weights than either part, so results are reported both raw and per parameter.
+- **M11 SimplexLoRA.** Built from scratch; see §5.
+- **C1 AdapterHub LoRA.** Exists only so the combinations have a same-library LoRA baseline. Day 1 checks that its parameter count matches M1's 344,064, which confirms it covers cross-attention too, and adjusts the configuration if not.
 
 ---
 
-## 8. Experiment Design
+## 5. SimplexLoRA from scratch: design
 
-### 8.1 Experiment matrix
+### 5.1 How the method works (Shalygin et al., 2026)
 
-**Core (team slides):** 3 datasets × 5 tracks = **15 runs** (after hyperparam selection, more training jobs for rank sweep).
+1. Each LoRA adapter i gets an importance weight ωᵢ ≥ 0. The weights always sum to n (the number of adapters), so the total rank budget can't grow.
+2. **Rank search, repeated K = 5 times:**
+   - Train the adapters and the ω weights together for T = 10 steps.
+   - Project ω back onto the set "non-negative, sums to n".
+   - Resize each adapter to rank rᵢ = ⌊r₀ · ωᵢ⌋, reinitializing any adapter whose rank changed.
+3. **Final training:** fix every ωᵢ to 1, reinitialize all adapters at their learned ranks, and train as ordinary LoRA.
 
-**Extended (this spec):** Add PubMedQA → **20 primary combinations**, plus ablations:
+The search takes K · T = 50 steps, under 5% of training.
 
-| Ablation ID | Description |
-|-------------|-------------|
-| A1 | LoRA rank ∈ {4, 8, 16} on all datasets |
-| A2 | Training data 10% / 25% on PhraseBank + PubMedQA (limited-data brief theme) |
-| A3 | Optional full FT on PhraseBank only |
-| A4 | PubMedQA: LoRA target module sweep minimal (`q,v`) vs extended (attention + FFN) |
+### 5.2 Components to build (responsibilities only, no code yet)
 
-### 8.2 Five tracks (per dataset)
+| Component | Responsibility |
+|-----------|----------------|
+| `SimplexLoRALinear` layer | Wraps a frozen `nn.Linear`. Holds Aᵢ (rᵢ × 512) and Bᵢ (384 × rᵢ), the scaling factor, and ωᵢ (trainable only during the search). Output = W₀x + ωᵢ · scale · Bᵢ(Aᵢx). Supports `resize(new_rank)` (A re-initialized, B zeroed, as in standard LoRA) and `merge()`. |
+| Injector | Replaces q and v in all 48 attention blocks: the same matrices as M1. |
+| Simplex projection | Euclidean projection onto {ω ≥ 0, Σω = n} using the standard sort-based algorithm (Duchi et al., 2008). |
+| Rank-search loop | K = 5 rounds of T = 10 joint steps. Loss = task loss + (λ/2)·‖ω − 1‖², with λ = 1e-4 and a separate learning rate of 5 for ω (the paper's BART-large settings, its closest model to Flan-T5). The adapters use AdamW at half the method's learning rate; ω uses plain SGD at learning rate 5 (our reading of the paper's "specialized update steps": an Adam step of size 5 would move every ω by ±5 per step). Then project and resize. |
+| Final trainer | Fixes ω = 1, reinitializes, then trains with the same budget and learning-rate grid as LoRA. The search steps are added to the training-time measurement. |
+| Rank logger | Records every adapter's rank after each round, for a heatmap of layer × {encoder self, decoder self, decoder cross} × {q, v}. |
 
-| Track | Trainable components | Selection on validation |
-|-------|----------------------|-------------------------|
-| **T0 Zero-shot** | None | N/A |
-| **T1 LoRA** | Adapters on **query & value** (slides); rank r ∈ {4,8,16} | Best r by validation metric |
-| **T2 QLoRA** | Same adapter config as **best LoRA r** | Fixed after T1 |
-| **T3 Prefix-Tuning** | Decoder **past_key_values** prefix (K/V); tune `num_virtual_tokens` ∈ {8,16,32,64} | Best prefix length |
-| **T4 SimplexLoRA** | Warm-up rank allocation; **total param budget matched** to best LoRA run | Budget match rule documented below |
+### 5.3 Matching LoRA's budget
 
-**SimplexLoRA budget matching:** If best LoRA uses r=8 on Q/V across L adapter locations with total trainable count N, set SimplexLoRA initial r₀ and adapter set so **total trainable parameters ≈ N** (±5%), per Shalygin et al. and slides.
+All 48 q/v matrices have the same shape (512 → 384), so a rank budget is exactly a parameter budget. With r₀ = 8, the sum of all ranks is at most 48 × 8 = 384, so SimplexLoRA never exceeds LoRA's 344,064 weights. Rounding down can lose a few ranks; we follow the paper (no redistribution) and report the actual count.
 
-### 8.3 Order of execution
+### 5.4 Tests that must pass before any experiment
 
-```mermaid
-flowchart TD
-  A[Prepare data and prompts] --> B[T0 Zero-shot all datasets]
-  B --> C[T1 LoRA rank sweep]
-  C --> D[T2 QLoRA at matched rank]
-  C --> E[T4 SimplexLoRA same budget]
-  B --> F[T3 Prefix length sweep]
-  C --> G[Test evaluation all selected configs]
-  D --> G
-  E --> G
-  F --> G
-```
+1. **Equivalence with LoRA:** with every ω = 1 and uniform rank 8, the outputs match PEFT LoRA given identical A and B weights (max absolute difference < 1e-5).
+2. **Projection:** the result is non-negative and sums to n; an input that already satisfies both is returned unchanged; on random vectors it matches a brute-force solver.
+3. **Resize:** after each round the sum of ranks stays within budget, and the parameter count matches the formula.
+4. **Gradients:** ω receives gradients during the search and none afterwards.
+5. **Merging:** merged and unmerged outputs are equal.
+6. **Final-stage cross-check:** a PEFT LoRA run with the learned ranks passed through `rank_pattern` reaches the same validation score within seed noise.
+7. **Optional:** run the authors' code (`github.com/brain-lab-research/SimplexLoRA`) on the same tiny setup and compare the learned ranks.
 
-### 8.4 PubMedQA role in matrix
+### 5.5 Details we had to decide (implemented in `3_simplexlora.ipynb`)
 
-- Run **all five tracks** on PubMedQA for consistency (20 combinations).
-- **Emphasize analysis** over raw score chasing: parameter efficiency, domain-shift narrative, optional full FT ablation.
-- Consider **not** running SimplexLoRA on artificial 211k pretrain unless time allows — keep labeled split protocol clean.
-
-### 8.5 Professor notebook mapping
-
-| BERT notebook step | FLAN-T5 project equivalent |
-|--------------------|----------------------------|
-| `load_dataset` + subsample | Full or stratified splits per §7 |
-| `AutoModelForSequenceClassification` | `AutoModelForSeq2SeqLM` |
-| `LoraConfig` + `get_peft_model` | Same; `TaskType.SEQ_2_SEQ_LM` |
-| `TrainingArguments` + `Trainer` | Same; `predict_with_generate=True` for eval |
-| `compute_metrics` accuracy | Task metrics §10 |
-| `results` dict + pandas | Central `results.json` / CSV |
-
-Reference SST-2 accuracies (notebook): Head-Only 0.615, Full FT 0.90, LoRA 0.885 — use as **pedagogical baseline** only; do not expect same numbers on FLAN-T5 generative tasks.
+- The scaling factor after a resize: α / rᵢ, as on our slides and as PEFT does with per-layer ranks (α fixed at 16).
+- Which optimizer updates ω: plain SGD at learning rate 5 (see the rank-search row above).
+- An adapter whose rank rounds down to 0 is dropped; it adds nothing to the output and has no weights.
+- Test 6 has two parts: PEFT LoRA built with the learned ranks (`rank_pattern`) has exactly the same trainable weights as our model, and after the same short training on PhraseBank its validation Macro-F1 is within 15 points of ours. The two start from different random adapters, and the validation set in this test has only 64 sentences, so the margin is wide on purpose.
+- `seconds_per_step` for SimplexLoRA divides the total time (search included) by all optimizer steps (search steps included).
 
 ---
 
-## 9. Hyperparameters & Tuning Protocol
+## 6. Training protocol
 
-### 9.1 Shared training defaults (starting point)
+### 6.1 Training budget per dataset (identical for every method)
 
-| Hyperparameter | Value | Notes |
-|----------------|-------|--------|
-| Optimizer | AdamW (LoRA/Prefix); Adafactor optional for QLoRA memory | |
-| Learning rate | 1e-4 – 5e-4 (LoRA); 1e-3 prefix (BERT notebook used 5e-4 LoRA, 1e-3 head) | Grid only if val unstable |
-| Epochs | 3–5 (PhraseBank/Dolly/PubMedQA); 2–3 DialogSum | Early stop on val metric plateau |
-| Batch size | 4 per device × grad_accum 4 → effective 16 | Tune to VRAM |
-| Weight decay | 0.01 | |
-| Warmup ratio | 0.06 | |
-| LR scheduler | linear | |
-| Max source length | 512 (768 for DialogSum if VRAM allows) | |
-| Max target length | 32 (128 DialogSum summaries) | |
-| Label smoothing | 0 | |
-| Seed | 42 | |
+| Dataset | Epochs | Effective batch | Validation scored | Checkpoint chosen by |
+|---------|--------|-----------------|-------------------|----------------------|
+| D1 | 5 | 16 | Every epoch, full validation set | Macro-F1 |
+| D2 | 8 | 16 | Every epoch, full validation set | Token F1 |
+| D3 | 2 | 16 | Every epoch, fixed 200-dialogue validation subset | ROUGE-L |
+| D4 | 2, on a fixed 10,000-pair training subset | 16 | Every epoch, fixed 200-example validation subset | ROUGE-L |
 
-### 9.2 LoRA / QLoRA
+Test sets: D1 and D2 in full, D3 all 500 test dialogues, D4 a fixed 1,000-pair test subset.
 
-| Parameter | Value |
-|-----------|--------|
-| `r` | {4, 8, 16} |
-| `lora_alpha` | 2×r (e.g. 16 when r=8) |
-| `lora_dropout` | 0.05–0.1 |
-| `target_modules` | Primary: `q`, `v` (T5 attention); PubMedQA ablation: add `k`, `o`, `wi_0`, `wi_1`, `wo` |
-| `bias` | `none` |
-| QLoRA | NF4, double quant, `bnb_4bit_compute_dtype=float16` |
+Shared settings: AdamW with weight decay 0.01, linear decay with 5% warmup, seed 42. Gradient accumulation is used only if a batch of 16 doesn't fit, and then for every method on that dataset.
 
-### 9.3 Prefix-Tuning
+The D3 and D4 budgets are cut to fit the 6-day schedule. Every method gets the same cut, so comparisons stay fair, but absolute ChEBI-20 scores will sit well below the published 50k-step reference.
 
-| Parameter | Value |
-|-----------|--------|
-| `num_virtual_tokens` | {8, 16, 32, 64} |
-| `prefix_projection` | false initially (fewer params); try true if underfitting |
-| Encoder prefix | **Off** (slides: decoder K/V prefix) |
+### 6.2 Learning-rate grids (starting points, adjusted after the Day 1 smoke runs)
 
-### 9.4 SimplexLoRA
+Grids are run on **D1 only**, where each run takes about 3 minutes. The best learning rate per method (by validation score) is then reused on D2–D4. A method's choice is made only once all 3 of its grid runs have finished; a run stopped by a run guard counts as finished but can't be chosen. This is a schedule compromise: a method whose best learning rate differs between datasets may be slightly under-tuned on D2–D4, and the report will say so.
 
-| Parameter | Suggested (from paper + slides) |
-|-----------|----------------------------------|
-| Warm-up repetitions K | 5 |
-| Warm-up steps T per repetition | 10–50 (scale with dataset size) |
-| λ (simplex reg) | paper default / grid {0.1, 1.0} |
-| Post-search | Reinitialize adapters; train standard LoRA with learned ranks |
-| Time accounting | Include warm-up in **total training time** metric |
+| Method | Grid |
+|--------|------|
+| B1 full fine-tuning | 5e-5, 1e-4, 3e-4 |
+| M1 LoRA, M2 DoRA, M3 QLoRA, M11 SimplexLoRA, C1 | 3e-4, 1e-3, 2e-3 |
+| M4 Prefix-Tuning, C2 | 1e-3, 3e-3, 1e-2 |
+| M5 Prompt-Tuning, M6 P-Tuning | 3e-3, 1e-2, 3e-2 |
+| M7 bottleneck adapter | 1e-4, 5e-4, 1e-3 |
+| M8 (IA)³ | 1e-3, 3e-3, 1e-2 |
+| M9, M10 combinations | 3e-4, 1e-3, 2e-3 |
 
-### 9.5 Selection protocol
+Tuning the learning rate per method matters: Biderman et al. found a per-method sweep was essential for a fair LoRA vs full fine-tuning comparison.
 
-1. Train all candidates on **validation** only for model selection.
-2. **Select:** smallest hyperparameter (rank or prefix length) that reaches **≥ 98% of best validation score** (tie-break toward fewer parameters) — or strict best if report requires.
-3. Run **single test evaluation** per (dataset, track) with chosen hyperparameters.
-4. Report confidence: fix seed; optional second seed {123} on PhraseBank for stability footnote.
+### 6.3 Default settings per method (main comparison)
 
-### 9.6 Decoding (evaluation)
+| Method | Settings |
+|--------|----------|
+| LoRA, DoRA, QLoRA | r = 8, α = 16, dropout 0.05, targets q and v |
+| SimplexLoRA | r₀ = 8, K = 5, T = 10, λ = 1e-4, ω learning rate 5 |
+| Prefix-Tuning | 20 virtual tokens, reparameterization MLP during training |
+| Prompt-Tuning | 20 virtual tokens, initialized from the instruction text |
+| P-Tuning | 20 virtual tokens, MLP prompt encoder |
+| Bottleneck adapter | Reduction factor 16 (bottleneck 32), after the feed-forward block |
+| (IA)³ | PEFT defaults for T5 |
+| LoRA + Prefix | LoRA r = 8 plus a 20-token prefix |
+| LoRA + Adapter | LoRA r = 8 plus a bottleneck with reduction factor 16 |
 
-| Setting | Value |
-|---------|--------|
-| `num_beams` | 4 |
-| `max_new_tokens` | Same as max target length |
-| Post-process | Lowercase strip; map to label set for classification tasks |
-| Forbidden | Change beams between methods for same dataset |
+The slides proposed choosing the LoRA rank from {4, 8, 16} on validation. Instead, the main comparison fixes r = 8 for every low-rank method so they share one budget, and E2 reports what changes with rank.
+
+### 6.4 Seeds
+
+- **Learning-rate selection** uses seed 42 on D1; the selected run counts as the first D1 seed.
+- **Final configurations (decided):** 3 seeds (42, 43, 44) on D1 and D2, which are cheap and noisy; one seed (42) on D3 and D4.
+- **Low-data study (E5):** always 3 seeds.
+- Results report mean ± standard deviation where 3 seeds exist, and bootstrap confidence intervals on single-seed test scores.
 
 ---
 
-## 10. Evaluation Metrics & Baselines
+## 7. Measurement protocol
 
-### 10.1 Per-task metrics
+### 7.1 Quality
 
-| Dataset | Primary | Secondary |
-|---------|---------|-----------|
-| Financial PhraseBank | Macro-F1 | Accuracy, confusion matrix |
-| Dolly IE | Token F1 | Exact match |
-| DialogSum | ROUGE-L | ROUGE-1, chrF optional |
-| PubMedQA | Macro-F1 | Accuracy |
+- **Classification (D1, OOD, FGT):** normalize the generated word (lowercase, strip punctuation) and map it to a label. Anything else counts as wrong and is reported as the invalid-output rate. Macro-F1 and accuracy use scikit-learn.
+- **Extraction (D2):** token F1 and exact match with SQuAD normalization, plus ROUGE-L because many answers are long.
+- **Summaries and descriptions (D3, D4):** ROUGE-1/2/L from `rouge-score` with stemming. BLEU-2 and BLEU-4 for D4, computed the same way as MolT5's evaluation script so numbers are comparable with the published T5-small reference: SciBERT (`allenai/scibert_scivocab_uncased`) word pieces, NLTK corpus BLEU, no smoothing.
+- **Gain recovered** = (method score − zero-shot score) ÷ (full fine-tuning score − zero-shot score). This is the main measure for Q1 and Q8.
 
-**Implementation notes:**
+### 7.2 Training cost
 
-- **Token F1:** Normalize whitespace/punctuation; tokenize target and prediction (simple whitespace or NLTK).
-- **ROUGE-L:** `rouge-score` or `evaluate` metric; same stemming settings across runs.
+- Trainable parameters, total parameters and % trainable, counted the same way as the professor's notebook.
+- Size of the saved adapter on disk, compared with a full fp32 copy of the model (~308 MB).
+- **Peak GPU memory:** reset the peak counters before training; read the peak allocated and peak reserved memory after. Batch size and sequence lengths are the same for every method on a dataset.
+- **Training time:** wall-clock time of the training loop excluding evaluation, plus time per optimizer step. SimplexLoRA includes its rank search.
 
-### 10.2 Efficiency metrics (all runs)
+### 7.3 Inference speed (E8)
 
-| Metric | Definition |
-|--------|------------|
-| Trainable parameters | `sum(p.numel() for p in model.parameters() if p.requires_grad)` |
-| Trainable % | trainable / total |
-| Peak GPU memory | `torch.cuda.max_memory_allocated()` reset per run |
-| Training time | Wall-clock train() only; SimplexLoRA includes warm-up |
-| Samples/sec | From Trainer logs |
-
-### 10.3 Baselines
-
-| Baseline | Purpose |
-|----------|---------|
-| T0 Zero-shot | Frozen FLAN-T5 with task prompts |
-| (Optional) Full fine-tuning | Upper bound on PhraseBank; cite cost |
-| Professor BERT results | Pedagogical comparison in written report only |
-
-### 10.4 Evaluation methodology (brief alignment)
-
-- **Consistent conditions:** Same splits, prompts, decoding, metrics code.
-- **Validation for selection; test for reporting.**
-- **Qualitative error analysis:** 10 failures per dataset per method (especially PubMedQA maybe/no confusion).
-- **Report tables:** Method × Dataset × {metric, params, memory, time}.
+- Fixed set of 200 test inputs per dataset, at batch sizes 1 and 16.
+- Two measurements:
+  - **End-to-end generation latency** with each method's natural output length.
+  - **Fixed-length forward-pass throughput**, with the decoder fed a fixed-length target, so per-token overhead is compared without output length getting in the way.
+- Batch size 1: 5 warm-up batches, then 20 timed batches. Batch size 16: 2 warm-up batches, then 10 timed batches. GPU synchronized before each timing; the median is reported. (Changed from "10 warm-up, median of 5" so each method takes about a minute.)
+- **Variants measured:**
+  - The base model, timed again inside every speed run so each "vs base" ratio compares two timings from the same session.
+  - Every method unmerged.
+  - LoRA, DoRA, (IA)³, SimplexLoRA and the LoRA part of the combinations, merged.
+  - QLoRA, both 4-bit unmerged and merged into a dequantized fp32 model (a timing only; that model is not re-scored).
+- **One GPU type for costs.** Every record stores the GPU name. Memory, time and speed tables use only runs on the GPU most runs used (the T4); scores use every run.
 
 ---
 
-## 11. Implementation Architecture
+## 8. Experiments
 
-**No code in this section** — repository layout and module responsibilities only.
+Everything is split into three priority tiers so that, if the schedule slips, the most important results already exist.
 
-### 11.1 Proposed repository layout
+- **Tier 1 (must have, done by end of 16 Dec):** every question gets at least a basic answer.
+- **Tier 2 (should have, done by the 17 Dec 18:00 run freeze):** fuller sweeps and the remaining method × dataset cells.
+- **Tier 3 (only if time is left):** listed at the end; not planned into the schedule.
 
-```
+| ID | Question | Tier 1 | Tier 2 | New training runs |
+|----|----------|--------|--------|-------------------|
+| E1 | Q1, Q8 | All 14 trained configurations (12 methods + C1 + C2) on D1 and D2. On D3 and D4: full fine-tuning, LoRA, DoRA, QLoRA, Prefix, Prompt, bottleneck adapter, (IA)³, SimplexLoRA. Zero-shot everywhere. ChEBI-20 pilot gate. | P-Tuning, LoRA + Prefix, LoRA + Adapter and the two AdapterHub controls (C1, C2) on D3 and D4 | ~130 |
+| E2 | Q2, Q8 | — | LoRA q/v at r ∈ {1, 4, 16, 64} on D1; at r ∈ {4, 16, 64, 256} on D4; "all linear layers" (q, k, v, o, wi_0, wi_1, wo) at r ∈ {8, 64} on D4. Rank 8 comes from E1. | ~10 |
+| E3 | Q3 | LoRA vs QLoRA at r = 8 on all four datasets (from E1, no new runs), plus 100-step memory-only runs at batch sizes 8, 16, 32 for full fine-tuning, LoRA and QLoRA on D3 | QLoRA at r ∈ {4, 16} on D1 (the matching LoRA runs come from E2) | ~11 short |
+| E4 | Q4 | — | {5, 50, 100} virtual tokens × Prefix, Prompt, P-Tuning on D1 (20 tokens comes from E1) | ~9 |
+| E5 | Q5 | — | D1 training sizes {32, 128, 512} (full size comes from E1) × full fine-tuning, LoRA, Prefix, Prompt, bottleneck adapter, (IA)³, SimplexLoRA × 3 seeds; at least 200 optimizer steps per run | ~63 short |
+| E6 | Q6 | — | Inference only: the seed-42 E1 models of full fine-tuning, LoRA, DoRA, QLoRA, Prefix, Prompt, bottleneck adapter, (IA)³ and SimplexLoRA, scored on SST-2 and on fixed 200-example subsets of the other three task test sets. Forgetting = base zero-shot score − adapted score on the probe. | 0 |
+| E7 | Q7 | Inference only: every D1-trained model scored on the 2,388 tweets, against its own in-domain score and the zero-shot base | — | 0 |
+| E8 | Q9 | Inference only: the §7.3 protocol for every method on D1 and D3 | — | 0 |
+
+**Tier 3 (only if time is left):** more seeds on D3 and D4, a DoRA rank sweep, D3 versions of E2/E4/E5, and training on the full ChEBI-20 training set.
+
+### 8.1 Compute estimate
+
+| Item | T4 GPU-hours |
+|------|--------------|
+| One run, for reference | D1 ~3 min, D2 ~6 min, D3 ~15 min, D4 ~12 min |
+| E1 Tier 1 (including D1 learning-rate grids and seeds) | ~12 |
+| E1 Tier 2 | ~2 |
+| E2–E5 | ~4 |
+| E6–E8 | ~3 |
+| **Planned total** | **~21** |
+| **With reruns and debugging (+40%)** | **~30, about 7–8 hours per member over 14–17 Dec** |
+
+These are estimates; the Day 1 smoke runs measure real step times, and the schedule is re-checked that evening. Free Colab doesn't guarantee a T4 or long sessions, so at least one member should have Colab Pro or pay-as-you-go compute units. Kaggle's T4 (same chip) is the overflow.
+
+---
+
+## 9. Code architecture
+
+The project is five Colab notebooks, one per stage, in the style of the professor's notebook (explanation, code, result, judge check). Training uses the Hugging Face `Trainer`.
+
+```text
 DLEndSem/
-├── README.md
-├── requirements.txt
-├── configs/
-│   ├── base.yaml                 # seed, paths, model id
-│   ├── datasets/
-│   │   ├── phrasebank.yaml
-│   │   ├── dolly_ie.yaml
-│   │   ├── dialogsum.yaml
-│   │   └── pubmedqa.yaml
-│   └── methods/
-│       ├── lora.yaml
-│       ├── qlora.yaml
-│       ├── prefix.yaml
-│       └── simplexlora.yaml
-├── data/
-│   └── processed/                # cached jsonl or HF arrow exports
-├── src/
-│   ├── data/
-│   │   ├── loaders.py            # load_dataset wrappers
-│   │   ├── prompts.py            # instruction templates §7
-│   │   ├── formatters.py         # input/target builders
-│   │   └── splits.py             # stratified split utilities
-│   ├── models/
-│   │   ├── backbone.py           # load flan-t5, quantization
-│   │   └── peft_factory.py       # LoRA, Prefix, QLoRA, SimplexLoRA builders
-│   ├── training/
-│   │   ├── trainer_factory.py    # TrainingArguments, collator
-│   │   ├── run_zero_shot.py
-│   │   ├── run_lora.py
-│   │   ├── run_qlora.py
-│   │   ├── run_prefix.py
-│   │   └── run_simplexlora.py
-│   ├── evaluation/
-│   │   ├── metrics.py            # F1, ROUGE, EM
-│   │   ├── generate.py           # batched inference
-│   │   └── efficiency.py         # param count, VRAM
-│   └── utils/
-│       ├── logging.py
-│       ├── seed.py
-│       └── io.py                 # save metrics JSON
-├── scripts/
-│   ├── run_matrix.sh             # orchestrate 15/20 experiments
-│   └── aggregate_results.py
-├── notebooks/
-│   ├── BERT_Fine_tuning.ipynb    # professor reference (read-only)
-│   └── analysis.ipynb            # plots
-├── artifacts/
-│   ├── adapters/                 # per-run PEFT checkpoints
-│   ├── metrics/                  # one JSON per run
-│   └── figures/
-└── docs/
-    ├── paper_notes/              # 3 paper writeups
-    └── PLANNING_TECH_SPEC.md     # this document
+├── ProjectInfo/            # brief, slides, professor notebook, this plan, SIMPLE_PLAN.md
+├── 1_data.ipynb            # settings, judge(), datasets D1–D4 + probes, prompts, metrics          (stages A–C)
+├── 2_methods.ipynb         # train_model (Trainer + callback), every method builder, merge, speed, log (D, F)
+├── 3_simplexlora.ipynb     # SimplexLoRA from scratch and its tests                                 (E)
+├── 4_experiments.ipynb     # runner, plans smoke and H1–H9, job-level guards                        (G2, H)
+├── 5_results.ipynb         # tables, charts, draft answers                                          (I)
+├── data_cache/             # downloaded and split datasets (git-ignored)
+├── results/                # runs.jsonl, predictions/, tables/, figures/
+├── artifacts/              # saved trained weights (git-ignored; on Google Drive)
+└── .nbsrc/                 # plain-text sources of the notebooks and local test tools (build.py, run_local.py)
 ```
 
-### 11.2 Module contracts
+Cells whose first line is `# [shared]` hold functions that later notebooks reuse: each later notebook runs those cells of the earlier notebooks with `load_shared(...)`, so nothing is copied twice.
 
-| Module | Inputs | Outputs |
-|--------|--------|---------|
-| `loaders.py` | dataset name, config | HF DatasetDict |
-| `formatters.py` | raw row | `input_text`, `target_text` |
-| `peft_factory.py` | method name, hyperparams | wrapped model |
-| `run_*.py` | dataset config, method config | metrics JSON, adapter path |
-| `aggregate_results.py` | metrics/*.json | summary CSV, LaTeX table |
+**How a run works:** `execute` in notebook 4 takes a run spec (dataset, method, learning rate, seed, overrides), builds a fresh model with `build_model`, trains it with `train_model`, scores validation and test, measures cost, and appends one row to `results/runs.jsonl`. Every method builder returns the model plus a parameter report, so the trainer never needs method-specific code. Plans H1–H9 are lists of run specs; `run_plan` runs the unfinished ones and stops the job if its first training run or three runs in a row fail.
 
-### 11.3 Orchestration
+**Each row in `runs.jsonl` records:**
+- Identity: run ID, experiment, dataset, method, hyperparameters, seed and learning rate.
+- Parameters: trainable, total, % trainable, and adapter size on disk.
+- Cost: peak memory (allocated and reserved), training time and time per step.
+- Scores: validation and test metrics, and the invalid-output rate.
+- Reproducibility: package versions, Python version and GPU name.
 
-- CLI pattern: `python -m src.training.run_lora --dataset phrasebank --rank 8 --output artifacts/run_id`
-- `run_matrix.sh` loops datasets × methods; skips QLoRA if `bitsandbytes` unavailable (document failure).
-- Store **config snapshot** alongside each artifact (YAML dump).
-
-### 11.4 Logging
-
-- Structured JSON lines: step, loss, eval_metric, memory, elapsed.
-- Hugging Face `report_to="none"` unless team enables WandB.
+**Run IDs** follow `{experiment}_{dataset}_{method}_{key settings}_lr{lr}_s{seed}`. The launcher skips run IDs already present in `runs.jsonl`, so members can share one queue across Colab or Kaggle sessions and resume after a disconnect.
 
 ---
 
-## 12. Team Individual Contributions
+## 10. Schedule, owners and daily gates
 
-Use this template in the final report; align with brief (“each member at least one experiment”).
+**Ownership** (adjust to the team's preference). Each member builds, runs and writes up their own methods and studies.
 
-| Member | Research & theory | Implementation | Experiments owned | Evaluation / analysis |
-|--------|-------------------|----------------|-------------------|------------------------|
-| **Aman** | Hu LoRA paper analysis | LoRA runner, rank sweep harness | PhraseBank + Dolly LoRA | Param efficiency plots |
-| **Jai** | Prefix-Tuning paper | Prefix runner, prompt templates | DialogSum Prefix + zero-shot | ROUGE error analysis |
-| **Udit** | QLoRA paper | QLoRA / bitsandbytes integration | QLoRA all datasets | VRAM / time benchmarks |
-| **Mihir** | SimplexLoRA paper | SimplexLoRA integration | PubMedQA all tracks + data % ablation | Domain-shift / LoRA-weak writeup |
+| Member | Methods | Studies | Shared infrastructure |
+|--------|---------|---------|-----------------------|
+| Aman | LoRA, DoRA, QLoRA | E2 rank, E3 quantization, E8 speed | Metrics and speed benchmark |
+| Jai | Prefix-Tuning, Prompt-Tuning, P-Tuning | E4 virtual tokens, E6 forgetting, E7 out-of-domain | Prompt templates, probe and tweet sets |
+| Udit | Zero-shot, full fine-tuning, bottleneck adapter, (IA)³, LoRA + Prefix, LoRA + Adapter, AdapterHub LoRA control | — | Environment, data module, trainer wrapper, results registry |
+| Mihir | SimplexLoRA (from scratch) | ChEBI-20 and its pilot gate, E5 low data | SimplexLoRA test suite |
 
-**Shared:** Dataset preprocessing, test-set evaluation script, final comparison tables, slides.
+**Day-by-day plan.** Whoever owns a method runs it on every dataset; Udit's runner is the only shared code path.
 
----
+| Day | Date | Work | End-of-day gate |
+|-----|------|------|-----------------|
+| 1 | Sat 13 Dec | **Morning:** Udit pins the environment and publishes the method-builder interface (a builder takes a config and returns the model plus a parameter report) and a minimal runner. **Rest of day:** data loaders and splits for every dataset (Udit); low-rank builders and metrics (Aman); prompt builders, templates, tweet and SST-2 sets (Jai); SimplexLoRA layer, projection and injector with tests 1–3 (Mihir). Smoke test for every method on a T4: 20 training steps on 64 examples, generate, save/load, merge where applicable, memory and step time. Checks: SMILES unknown-token rate, AdapterHub prefix coverage of the encoder, AdapterHub LoRA parameter count. | Feasibility table green for every method except SimplexLoRA's final stage; all datasets load; step times recorded and compute plan re-checked |
+| 2 | Sun 14 Dec | Zero-shot on all datasets and probes. Full fine-tuning on D1–D4. **ChEBI-20 pilot gate by midday.** Learning-rate grids on D1 for every method, each owner running their own. SimplexLoRA rank search and tests 4–6. | Pilot decided; best learning rate per method chosen; SimplexLoRA tests 1–5 pass |
+| 3 | Mon 15 Dec | E1 Tier 1: extra D1 seeds, D2 (3 seeds), then D3 and D4, each owner running their own methods. SimplexLoRA joins E1. | E1 Tier 1 complete on D1 and D2; D3/D4 at least half done |
+| 4 | Tue 16 Dec | Finish E1 Tier 1 on D3 and D4. Run E3 Tier 1, E7 and E8. Start Tier 2. Each owner starts writing their method section. | **All Tier 1 results in `runs.jsonl`** |
+| 5 | Wed 17 Dec | Tier 2: E1 remainder, E2, E4, E5, E6. Aggregate tables and plots. **Run freeze at 18:00.** | Final tables and figures |
+| 6 | Thu 18 Dec | Report and slides finished, final checks, **submission**. | Submitted |
 
-## 13. Timeline & Milestones
-
-Assume course schedule with **initial evaluation ~21 Nov 2026** (per slides); adjust dates to actual syllabus.
-
-| Phase | Milestone | Outputs |
-|-------|-----------|---------|
-| W1 | Literature + spec freeze | 3 paper summaries draft; this spec approved |
-| W2 | Data + zero-shot | Processed splits; T0 metrics all datasets |
-| W3 | LoRA + Prefix | Rank/prefix sweeps; validation curves |
-| W4 | QLoRA + SimplexLoRA | Memory logs; budget-matched SimplexLoRA |
-| W5 | PubMedQA + ablations | Domain-shift analysis; limited-data runs |
-| W6 | Test eval + report | Final tables, figures, individual sections |
-| Initial eval (if prior) | Papers + datasets + theory + arch plan | Slides 1–21 content |
+**SimplexLoRA safeguard.** The rank search is the new part of SimplexLoRA and stays from scratch no matter what. If the from-scratch final-training stage isn't passing its tests by noon on Day 3, the final stage switches to PEFT LoRA with the learned ranks (`rank_pattern`), which test 6 already checks is equivalent. SimplexLoRA stays in every result either way, and the report states which final stage was used.
 
 ---
 
-## 14. Risks & Mitigations
+## 11. Risks and mitigations
 
-| Risk | Impact | Mitigation |
-|------|--------|------------|
-| DialogSum OOM | Training fails | Truncate to 512; gradient checkpointing; smaller batch; fewer epochs |
-| SimplexLoRA not in PEFT | Implementation delay | Port reference code; fall back to standard LoRA + document gap |
-| QLoRA unstable on T5-small | NaN / poor quality | Use fp16 compute; lower LR; verify `prepare_model_for_kbit_training` |
-| PubMedQA label noise (maybe) | Low F1 | Macro-F1; report per-class; qualitative review |
-| SimplexLoRA gains negligible on 77M | Weak contribution | Frame as **negative result** validating slides’ open question |
-| Dolly filter too small | High variance | Report exact N; bootstrap CI on F1 |
-| HF dataset revision | Non-reproducible | Pin `datasets` revision / save snapshot |
-| Test leakage on PubMedQA | Invalid scores | Hold out official test or fixed 15% split never used in selection |
-
----
-
-## 15. Success Criteria
-
-### 15.1 Minimum viable project
-
-- [ ] All **15** core experiments (3 datasets × 5 tracks) completed with test metrics logged.
-- [ ] Three paper analyses and theoretical comparison section complete.
-- [ ] Unified results table: task score, trainable params, peak memory, training time.
-- [ ] Reproducible repo with configs and at least one scripted training entrypoint per method.
-
-### 15.2 Target excellence
-
-- [ ] PubMedQA fourth dataset with **documented LoRA inefficiency** analysis supported by numbers.
-- [ ] Rank and prefix length selection protocol followed; ablation on limited data.
-- [ ] Clear answer to slides’ question: *Do SimplexLoRA results from 8B models transfer to FLAN-T5-small?*
-- [ ] Comparison visualizations (accuracy vs trainable params) mirroring professor notebook.
-
-### 15.3 Non-goals
-
-- Beating SOTA on DialogSum or PubMedQA leaderboard.
-- Production medical deployment.
+| Risk | Mitigation |
+|------|------------|
+| 6-day schedule slips | Priority tiers (§8); daily gates (§10); runner and builder interface published on Day 1 morning so all four members build in parallel; run freeze at 18:00 on 17 Dec |
+| `adapters` and PEFT can't share one environment | Two environments with a LoRA calibration run in each (§2.4) |
+| fp16 NaN losses with Flan-T5 | fp32 everywhere; QLoRA computes in fp32 |
+| Colab quota, session limits or a non-T4 GPU | At least one Colab Pro or pay-as-you-go account; Kaggle T4 as overflow; resumable run queue; GPU name recorded and checked |
+| ChEBI-20 doesn't show a LoRA gap | Pilot gate on Day 2; backup is the reverse direction (description → SMILES) |
+| Slow generation on D3 and D4 | 200-example validation subsets for checkpoint selection; batched generation; test scored once |
+| Bugs in the from-scratch SimplexLoRA | The §5.4 tests must pass before any experiment, including equivalence with PEFT LoRA; Day 3 safeguard for the final stage (§10) |
+| Prompt-based methods learn little on a 77M model | Expected from published results (Lester et al.); widen the learning-rate grid if the loss stays flat; report as a finding |
+| QLoRA saves little memory on a 77M model | Expected (§4.2); E3 reports weight vs activation memory separately |
+| Small Dolly test set | Bootstrap confidence intervals; 3 seeds |
+| Overlap with Flan's training data | The zero-shot baseline shows what the model already knows; discussed in the report |
 
 ---
 
-## 16. Appendix
+## 12. Out of scope
 
-### 16.1 LoRA equations (Hu et al.)
-
-$$
-h = W_0 x + \frac{\alpha}{r} B A x, \quad A \in \mathbb{R}^{r \times k},\; B \in \mathbb{R}^{d \times r}
-$$
-
-$$
-\Delta W = \frac{\alpha}{r} B A
-$$
-
-Trainable per adapted matrix: \(r(d + k)\) vs full \(dk\).
-
-### 16.2 Prefix-Tuning (Li & Liang)
-
-Prepended virtual tokens \(P\) to keys/values in autoregressive stack; only \(P\) trained; model weights frozen.
-
-### 16.3 QLoRA forward (Dettmers et al.)
-
-$$
-h = \mathrm{dequant}(W_4) x + \frac{\alpha}{r} B A x
-$$
-
-### 16.4 Method comparison table (from team slides, extended)
-
-| Aspect | Prefix-Tuning | LoRA | SimplexLoRA | QLoRA |
-|--------|---------------|------|-------------|-------|
-| Base weights during training | Frozen | Frozen | Frozen | Frozen, 4-bit NF4 |
-| What is learned | Attention K/V prefix | Low-rank weight deltas | LoRA with learned per-adapter ranks | LoRA adapters |
-| Capacity control | Prefix length | Rank r (uniform) | Rank budget via simplex | Rank r (as LoRA) |
-| Inference | Extra prefix compute | Can merge ΔW into W | Same as LoRA | Dequant + adapter |
-| Best when (hypothesis) | Low data, steers generation | General efficient FT | Tight rank budget | GPU memory bound |
-
-### 16.5 Key references
-
-- Jin, Q., et al. (2019). PubMedQA. EMNLP-IJCNLP.
-- Hu, J., et al. (2021). LoRA. ICLR 2022.
-- Li, X. L., & Liang, P. (2021). Prefix-Tuning. ACL.
-- Dettmers, T., et al. (2023). QLoRA. NeurIPS.
-- Shalygin, I., et al. (2026). SimplexLoRA. EMNLP Findings.
-- Christophe, et al. (2024). Med42 — full FT vs LoRA on medical benchmarks. arXiv:2404.14779.
-- Vocabulary / OOV in medical summarization (2025). ACL Findings.
-
-### 16.6 Professor notebook reference metrics (SST-2, BERT-base, 1k train)
-
-| Method | Val accuracy | Trainable % |
-|--------|--------------|-------------|
-| Head-Only | 0.615 | ~0.0014% |
-| Full FT | 0.900 | 100% |
-| LoRA (r=8) | 0.885 | ~0.27% |
-| Adapters | 0.880 | ~1.89% |
-| Soft Prompt | 0.590 | ~0.0084% |
+- Research-paper analyses (already delivered) and the technical-understanding material (covered in the viva).
+- Models larger than Flan-T5-small.
+- Other PEFT variants (AdaLoRA, VeRA, LoHa, and so on).
+- Deployment, and any clinical or production use.
 
 ---
 
-*End of Planning Tech Spec.*
+## 13. Decisions
+
+**Recorded on 12 Dec:**
+
+1. Fourth dataset: **ChEBI-20**, with the Day 2 pilot gate and the reverse-direction backup.
+2. Seeds: **3 on PhraseBank and Dolly, 1 on DialogSum and ChEBI-20**.
+3. GPU: **Colab T4** for every reported number.
+4. Final submission: **18 Dec**, so the plan uses the 6-day schedule in §10.
+
+**Still to approve before Day 1:**
+
+5. The schedule cuts: learning rates tuned on PhraseBank only (§6.2), shorter DialogSum and ChEBI-20 budgets (§6.1), and the Tier 1 / Tier 2 split (§8).
+6. The SimplexLoRA safeguard for the final training stage (§10).
+7. The ownership table (§10).
+
+---
+
+## References
+
+- Hu et al. (2021). LoRA. arXiv:2106.09685
+- Liu et al. (2024). DoRA: Weight-Decomposed Low-Rank Adaptation. arXiv:2402.09353
+- Dettmers et al. (2023). QLoRA. arXiv:2305.14314
+- Li & Liang (2021). Prefix-Tuning. arXiv:2101.00190
+- Lester et al. (2021). The Power of Scale for Parameter-Efficient Prompt Tuning. arXiv:2104.08691
+- Liu et al. (2021). GPT Understands, Too (P-Tuning). arXiv:2103.10385
+- Houlsby et al. (2019). Parameter-Efficient Transfer Learning for NLP. arXiv:1902.00751
+- Liu et al. (2022). Few-Shot Parameter-Efficient Fine-Tuning is Better and Cheaper than In-Context Learning ((IA)³). arXiv:2205.05638
+- Shalygin et al. (2026). SimplexLoRA. EMNLP 2026 Findings, arXiv:2610.37206. Code: github.com/brain-lab-research/SimplexLoRA
+- Biderman et al. (2024). LoRA Learns Less and Forgets Less. arXiv:2405.09673
+- Edwards et al. (2022). Translation between Molecules and Natural Language (MolT5, ChEBI-20). arXiv:2204.11817. Data: github.com/blender-nlp/MolT5
+- PEFT: Prefix tuning on encoder–decoder models affects only the decoder — huggingface/peft PR #2989 and discussion #2974 (January 2026)
+- AdapterHub `adapters` 1.3.0 (requires `transformers ~=4.57.6`); method combinations: docs.adapterhub.ml/method_combinations.html
+- PEFT mixed adapter types: huggingface.co/docs/peft/developer_guides/mixed_models
+- Flan-T5 fp16 NaN issue: huggingface/transformers issue #23918
